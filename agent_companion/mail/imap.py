@@ -93,6 +93,7 @@ class ImapSource:
         if not _ACCOUNT.fullmatch(account or ""):
             raise ValueError("not a plain account id")
         self.account = account
+        self.last_unthreaded = False
 
     def _open(self):
         credentials = _credentials(self.account)
@@ -132,15 +133,21 @@ class ImapSource:
         finally:
             client.logout()
 
-    def create_draft(self, thread_id: str, to: str, subject: str, body: str) -> str:
-        if not validate.valid_id(thread_id):
+    def create_draft(self, thread_id: str, to: str, subject: str, body: str, *, reply_to: str = "") -> str:
+        self.last_unthreaded = False
+        if thread_id and not validate.valid_id(thread_id):
+            raise ValueError("not a message id")
+        if reply_to and not validate.valid_id(reply_to):
+            raise ValueError("not a reply-to message id")
+        reply_to_message_id = reply_to or thread_id
+        if not reply_to_message_id:
             raise ValueError("not a message id")
         address = validate.bare_address(to)
         if not address:
             raise ValueError("not an address")
         credentials, client = self._open()
         try:
-            original = self._fetch(client, thread_id)
+            original = self._fetch(client, reply_to_message_id)
             message = EmailMessage()
             message["From"] = credentials["address"]
             message["To"] = address
