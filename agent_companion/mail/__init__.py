@@ -28,8 +28,8 @@ class MailSource(Protocol):
     def read(self, msg_id: str) -> dict:
         """One message, with its text under "body"."""
 
-    def create_draft(self, thread_id: str, to: str, subject: str, body: str) -> str:
-        """Put a draft in the owner's drafts folder, in that thread. Returns its id."""
+    def create_draft(self, thread_id: str, to: str, subject: str, body: str, *, reply_to: str = "") -> str:
+        """Put a draft in the owner's drafts folder. Returns its id."""
 
 
 _FACTORIES: dict[str, Callable[[str], MailSource]] = {}

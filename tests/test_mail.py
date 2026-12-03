@@ -70,6 +70,12 @@ class FakeSource:
         return "draft%d" % len(self.made)
 
 
+class ReplyToFakeSource(FakeSource):
+    def create_draft(self, thread_id, to, subject, body, *, reply_to=""):
+        self.made.append((thread_id, to, subject, body, reply_to))
+        return "draft%d" % len(self.made)
+
+
 def test_approve_is_idempotent():
     queue.write_draft(_item())
     src = FakeSource()
@@ -92,6 +98,23 @@ def test_approve_uses_the_edited_reply():
     src = FakeSource()
     queue.approve_pending(src)
     assert src.made[0][3] == "Edited."
+
+
+@pytest.mark.parametrize("field", ["reply_to", "message_id"])
+def test_approve_prefers_an_explicit_reply_message_id(field):
+    queue.write_draft(_item("rowid123", **{field: "replyid123"}))
+    queue.mark("rowid123", "approved")
+    src = ReplyToFakeSource()
+    assert queue.approve_pending(src) == 1
+    assert src.made[0][4] == "replyid123"
+
+
+def test_approve_uses_a_drafter_row_id_as_the_reply_message_id():
+    queue.write_draft(_item("rowid123"))
+    queue.mark("rowid123", "approved")
+    src = ReplyToFakeSource()
+    assert queue.approve_pending(src) == 1
+    assert src.made[0][4] == "rowid123"
 
 
 def test_a_failing_source_leaves_the_draft_for_the_next_pass():
@@ -169,6 +192,7 @@ def test_gmail_source_uses_read_tools_to_list_and_create_tool_to_draft(monkeypat
     assert src.list_new(0)[0]["id"] == "m1"
     assert src.read("m1")["body"] == "hello"
     assert src.create_draft("t1", "a@example.com", "Re: s", "body") == "draft_abc12345"
+    assert src.last_unthreaded is False
     assert run.calls[0][1] == gmail.drafter_allowed_tools()
     assert run.calls[2][1] == gmail.approver_allowed_tools()
     assert run.kwargs[0]["need_tools"] == gmail.PREFIX
@@ -177,9 +201,32 @@ def test_gmail_source_uses_read_tools_to_list_and_create_tool_to_draft(monkeypat
 
 
 def test_a_draft_id_must_look_like_one(monkeypatch):
-    monkeypatch.setattr(gmail.claude, "run", Run(["ERROR no luck"]))
+    monkeypatch.setattr(gmail.claude, "run", Run(["ERROR no luck draft_abc12345"]))
     with pytest.raises(RuntimeError):
         mail.source("gmail").create_draft("t", "a@example.com", "s", "b")
+
+
+def test_approver_prompt_uses_reply_to_and_accepts_an_unthreaded_fallback(monkeypatch):
+    run = Run(["r-abc12345 UNTHREADED"])
+    monkeypatch.setattr(gmail.claude, "run", run)
+    src = gmail.GmailSource()
+    assert src.create_draft("thread_123", "ann@example.com", "subject", "body",
+                            reply_to="reply_123") == "r-abc12345"
+    assert src.last_unthreaded is True
+    prompt = run.calls[0][0]
+    assert "reply to message id: reply_123" in prompt
+    assert "Pass exactly that reply to message id as replyToMessageId" in prompt
+    assert "ONE more time with the same to, subject and body but WITHOUT replyToMessageId" in prompt
+
+
+def test_approver_allows_an_unthreaded_draft_when_both_ids_are_empty(monkeypatch):
+    run = Run(["draft_abc12345"])
+    monkeypatch.setattr(gmail.claude, "run", run)
+    src = gmail.GmailSource()
+    assert src.create_draft("", "ann@example.com", "subject", "body") == "draft_abc12345"
+    assert src.last_unthreaded is False
+    assert "reply to message id: (none)" in run.calls[0][0]
+    assert "Call create_draft without replyToMessageId" in run.calls[0][0]
 
 
 def test_draft_pass_queues_what_the_model_keeps(monkeypatch):
@@ -419,12 +466,21 @@ def test_approver_holds_only_create_draft():
 
 
 @pytest.mark.parametrize("thread,to", [("t1", "a@example.com\nBcc: x@example.org"), ("t1", "nope"), ("bad id", "a@example.com"),
-                                      ("t1;x", "a@example.com"), ("", "a@example.com")])
+                                      ("t1;x", "a@example.com")])
 def test_approver_refuses_bad_input_before_claude_runs(monkeypatch, thread, to):
     run = Run(["draft_abc12345"])
     monkeypatch.setattr(gmail.claude, "run", run)
     with pytest.raises(ValueError):
         mail.source("gmail").create_draft(thread, to, "Re: s", "body")
+    assert run.calls == []
+
+
+def test_approver_refuses_a_bad_reply_to_before_claude_runs(monkeypatch):
+    run = Run(["draft_abc12345"])
+    monkeypatch.setattr(gmail.claude, "run", run)
+    with pytest.raises(ValueError):
+        mail.source("gmail").create_draft("thread_123", "ann@example.com", "subject", "body",
+                                            reply_to="bad id")
     assert run.calls == []
 
 
@@ -558,7 +614,8 @@ class FakeImap:
             return "OK", [b"12 13"]
         request = args[-1]
         if request == "(BODY.PEEK[])":
-            return "OK", [(b"13", b"From: Sender <sender@example.com>\nTo: other@example.com\nSubject: Question\nMessage-ID: <m13@example.com>\n\nHello there.")]
+            uid = str(args[0]).encode()
+            return "OK", [(uid, b"From: Sender <sender@example.com>\nTo: other@example.com\nSubject: Question\nMessage-ID: <m" + uid + b"@example.com>\n\nHello there.")]
         return "OK", [(b"13", b"From: Sender <sender@example.com>\nTo: other@example.com\nSubject: Question\nDate: Wed, 29 Oct 2026 10:00:00 +0000\n\n")]
 
     def append(self, folder, flags, when, raw):
@@ -588,11 +645,12 @@ def test_imap_source_lists_reads_and_places_a_threaded_draft(tmp_path, monkeypat
     assert [row["id"] for row in listed] == ["13", "12"]
     assert listed[0]["thread"] == "13" and listed[0]["from"].startswith("Sender")
     assert src.read("13") == {"id": "13", "body": "Hello there."}
-    assert src.create_draft("13", "Sender <sender@example.com>", "Re: Question", "Sounds good.") == "77"
+    assert src.create_draft("13", "Sender <sender@example.com>", "Re: Question", "Sounds good.", reply_to="12") == "77"
+    assert src.last_unthreaded is False
     folder, flags, _, raw = client.appended
     message = BytesParser(policy=policy.default).parsebytes(raw)
-    assert (folder, flags, message["To"], message["In-Reply-To"], message.get_content().strip()) == (
-        "[Gmail]/Drafts", "\\Draft", "sender@example.com", "<m13@example.com>", "Sounds good.")
+    assert (folder, flags, message["To"], message["In-Reply-To"], message["References"], message.get_content().strip()) == (
+        "[Gmail]/Drafts", "\\Draft", "sender@example.com", "<m12@example.com>", "<m12@example.com>", "Sounds good.")
     operations = {call[0] for call in client.calls}
     assert operations <= {"login", "select", "uid", "logout"}
 

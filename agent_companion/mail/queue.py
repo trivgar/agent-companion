@@ -10,6 +10,7 @@ so a torn write can never damage a draft. Every write is temp file then rename.
 from __future__ import annotations
 
 import fcntl
+import inspect
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import time
 from pathlib import Path
 
 from .. import config
+from . import validate
 
 MAX_AGE = 14 * 86400          # a reply to a fortnight-old thread is worse than none
 STATES = ("pending", "approved", "rejected")
@@ -179,6 +181,22 @@ def awaiting_draft(account: str | None = None) -> list[dict]:
     return [d for d in read_queue(account=account) if d["state"] == "approved" and not d["gmail_draft_id"]]
 
 
+def _reply_to(draft: dict) -> str:
+    for field in ("reply_to", "message_id"):
+        value = draft.get(field)
+        if validate.valid_id(value):
+            return value
+    if "thread" in draft and validate.valid_id(draft.get("id")):
+        return draft["id"]
+    return ""
+
+
+def _accepts_reply_to(create_draft) -> bool:
+    parameters = inspect.signature(create_draft).parameters.values()
+    return any(parameter.name == "reply_to" or parameter.kind is inspect.Parameter.VAR_KEYWORD
+               for parameter in parameters)
+
+
 def approve_pending(source) -> int:
     """Create a draft in the owner's account for every approved reply that has
     none, once. Returns how many were made. A lock keeps two passes (the page's
@@ -196,13 +214,19 @@ def approve_pending(source) -> int:
             return 0
         n = 0
         account = str(getattr(source, "account", "owner") or "owner")
+        create_draft = source.create_draft
+        accepts_reply_to = _accepts_reply_to(create_draft)
         for d in awaiting_draft(account):
             subject = str(d.get("subject") or "")
             if not subject.lower().startswith("re:"):
                 subject = "Re: " + subject
             try:
-                new_id = source.create_draft(str(d.get("thread") or ""), str(d.get("from") or ""),
-                                             subject, str(d.get("reply") or ""))
+                args = (str(d.get("thread") or ""), str(d.get("from") or ""),
+                        subject, str(d.get("reply") or ""))
+                if accepts_reply_to:
+                    new_id = create_draft(*args, reply_to=_reply_to(d))
+                else:
+                    new_id = create_draft(*args)
             except Exception:
                 continue
             if mark_drafted(d["id"], new_id, account=account):
