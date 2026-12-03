@@ -210,7 +210,7 @@ def test_approver_prompt_uses_reply_to_and_accepts_an_unthreaded_fallback(monkey
     run = Run(["r-abc12345 UNTHREADED"])
     monkeypatch.setattr(gmail.claude, "run", run)
     src = gmail.GmailSource()
-    assert src.create_draft("thread_123", "recipient@example.test", "subject", "body",
+    assert src.create_draft("thread_123", "ann@example.com", "subject", "body",
                             reply_to="reply_123") == "r-abc12345"
     assert src.last_unthreaded is True
     prompt = run.calls[0][0]
@@ -223,7 +223,7 @@ def test_approver_allows_an_unthreaded_draft_when_both_ids_are_empty(monkeypatch
     run = Run(["draft_abc12345"])
     monkeypatch.setattr(gmail.claude, "run", run)
     src = gmail.GmailSource()
-    assert src.create_draft("", "recipient@example.test", "subject", "body") == "draft_abc12345"
+    assert src.create_draft("", "ann@example.com", "subject", "body") == "draft_abc12345"
     assert src.last_unthreaded is False
     assert "reply to message id: (none)" in run.calls[0][0]
     assert "Call create_draft without replyToMessageId" in run.calls[0][0]
@@ -479,7 +479,7 @@ def test_approver_refuses_a_bad_reply_to_before_claude_runs(monkeypatch):
     run = Run(["draft_abc12345"])
     monkeypatch.setattr(gmail.claude, "run", run)
     with pytest.raises(ValueError):
-        mail.source("gmail").create_draft("thread_123", "recipient@example.test", "subject", "body",
+        mail.source("gmail").create_draft("thread_123", "ann@example.com", "subject", "body",
                                             reply_to="bad id")
     assert run.calls == []
 
