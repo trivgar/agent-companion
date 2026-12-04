@@ -65,7 +65,8 @@ def run(source) -> int:
             continue
         m = validate.check_message(raw)
         if m is None:
-            log.warning("mail: skipped a message whose id, thread or addresses failed validation: %.60r", raw.get("id"))
+            log.warning("mail: skipped a message whose id, thread or addresses failed validation: %.60r (%s)",
+                        raw.get("id"), validate.why_refused(raw))
             continue
         if not _NO_REPLY.search(m["from"]):
             new.append(m)
