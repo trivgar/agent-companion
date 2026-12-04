@@ -704,3 +704,49 @@ def test_the_drafters_skip_line_carries_the_reason(caplog):
     with caplog.at_level(logging.WARNING):
         assert draft.run(Source()) == 0
     assert "'m9' (to <list>)" in caplog.text
+
+
+def test_gmail_listing_asks_only_for_the_hours_since_the_watermark():
+    now = 1_800_000_000.0
+    # one hour back, plus the hour of overlap
+    assert "`newer_than:2h`" in gmail._window(now - 3600, now)
+    assert "`newer_than:11h`" in gmail._window(now - 9.5 * 3600, now)
+    # Gmail's after: takes a day, so an old or missing watermark asks by day
+    day = time.strftime("%Y/%m/%d", time.localtime(now - 3 * 86400))
+    assert gmail._window(now - 3 * 86400, now) == f"since {day}"
+    assert gmail._window(0, now).startswith("since ")
+    assert gmail._window(now + 7200, now).startswith("since ")
+
+
+def test_gmail_listing_puts_the_window_in_the_prompt(monkeypatch):
+    run = Run(["[]"])
+    monkeypatch.setattr(gmail.claude, "run", run)
+    assert gmail.GmailSource().list_new(time.time() - 1800) == []
+    assert "newer_than:2h" in run.calls[0][0]
+
+
+def test_gmail_read_only_question_is_asked_again_after_a_slip(monkeypatch):
+    good = json.dumps([{"id": "m1"}])
+    run = Run(['[{"id": "m1", "snippet": "she said "hi""}]', good])
+    monkeypatch.setattr(gmail.claude, "run", run)
+    assert gmail.GmailSource().list_new(0) == [{"id": "m1"}]
+    assert len(run.calls) == 2 and run.calls[0] == run.calls[1]
+
+    run = Run(["I could not find any.", "still nothing I can type"])
+    monkeypatch.setattr(gmail.claude, "run", run)
+    with pytest.raises(RuntimeError, match="no JSON"):
+        gmail.GmailSource().read("m1")
+    assert len(run.calls) == 2
+
+
+def test_gmail_run_that_never_started_is_not_asked_twice(monkeypatch):
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(1)
+        raise RuntimeError("claude did not run: timed out")
+
+    monkeypatch.setattr(gmail.claude, "run", run)
+    with pytest.raises(RuntimeError, match="did not run"):
+        gmail.GmailSource().list_new(0)
+    assert len(calls) == 1
