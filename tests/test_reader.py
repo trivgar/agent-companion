@@ -178,6 +178,36 @@ def test_missing_home_returns_empty(tmp_path):
     assert SessionReader(tmp_path / "nope").snapshot() == []
 
 
+def test_last_activity_uses_the_last_dated_transcript_record_not_its_fresh_mtime(tmp_path, monkeypatch):
+    now = 1_800_000_000.0
+    monkeypatch.setattr("agent_companion.reader.time.time", lambda: now)
+    home = _home(tmp_path)
+    _reply_with_usage(home, "2027-01-13T08:00:00Z")
+    transcript = next((home / "projects").glob("*/sid1.jsonl"))
+    os.utime(transcript, (now, now))
+
+    assert SessionReader(home).snapshot()[0]["last_activity"] == 172_800.0
+
+
+def test_last_activity_falls_back_to_registry_status_time_then_transcript_mtime(tmp_path, monkeypatch):
+    now = 1_800_000_000.0
+    monkeypatch.setattr("agent_companion.reader.time.time", lambda: now)
+    home = _home(tmp_path)
+    transcript = next((home / "projects").glob("*/sid1.jsonl"))
+    os.utime(transcript, (now, now))
+    registry = home / "sessions" / f"{os.getpid()}.json"
+    record = json.loads(registry.read_text())
+    record["statusUpdatedAt"] = (now - 3_600) * 1000
+    registry.write_text(json.dumps(record))
+
+    assert SessionReader(home).snapshot()[0]["last_activity"] == 3_600.0
+
+    del record["statusUpdatedAt"]
+    registry.write_text(json.dumps(record))
+    os.utime(transcript, (now - 7_200, now - 7_200))
+    assert SessionReader(home).snapshot()[0]["last_activity"] == 7_200.0
+
+
 # --- blocked-on-you marker -------------------------------------------------
 
 def _touch_marker(home, pid, when):
@@ -205,6 +235,18 @@ def test_marker_older_than_the_transcript_clears_itself(tmp_path):
     t = next((home / "projects").glob("*/sid1.jsonl"))
     _touch_marker(home, os.getpid(), t.stat().st_mtime - 60)
     assert SessionReader(home).snapshot()[0]["waiting"] is False
+
+
+def test_touching_a_transcript_does_not_clear_waiting_after_its_last_activity(tmp_path, monkeypatch):
+    now = 1_800_000_000.0
+    monkeypatch.setattr("agent_companion.reader.time.time", lambda: now)
+    home = _home(tmp_path)
+    _reply_with_usage(home, "2027-01-13T08:00:00Z")
+    transcript = next((home / "projects").glob("*/sid1.jsonl"))
+    _touch_marker(home, os.getpid(), now - 60)
+    os.utime(transcript, (now, now))
+
+    assert SessionReader(home).snapshot()[0]["waiting"] is True
 
 
 # --- subagents cost money and belong to their own context ------------------
@@ -408,3 +450,22 @@ def test_a_subagent_with_no_timestamp_has_no_start(tmp_path):
     _subagent_file(home, "plain", "", 10, time.time() - 5)
     sub = SessionReader(home).snapshot()[0]["subagents"][0]
     assert sub["started_at"] is None and sub["label"] == "plain"
+
+
+def test_any_dated_line_after_the_marker_clears_waiting(tmp_path, monkeypatch):
+    # A refusal or a tool result is a line with a time and no reply: the
+    # prompt was answered, so the session is no longer waiting.
+    now = 1_800_000_000.0
+    monkeypatch.setattr("agent_companion.reader.time.time", lambda: now)
+    home = _home(tmp_path)
+    _reply_with_usage(home, "2027-01-13T08:00:00Z")
+    transcript = next((home / "projects").glob("*/sid1.jsonl"))
+    _touch_marker(home, os.getpid(), now - 600)
+    assert SessionReader(home).snapshot()[0]["waiting"] is True
+    with transcript.open("a") as fh:
+        fh.write(json.dumps({"type": "user", "timestamp": "2027-01-15T07:55:00Z",
+                             "message": {"role": "user", "content": [
+                                 {"type": "tool_result", "tool_use_id": "t1", "content": "refused"}]}}) + "\n")
+    row = SessionReader(home).snapshot()[0]
+    assert row["waiting"] is False
+    assert row["last_activity"] == 300.0

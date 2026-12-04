@@ -41,6 +41,8 @@ def live_sessions(sessions_dir: Path) -> list[dict]:
             "project": os.path.basename(cwd.rstrip("/")) if cwd else "",
             "name": rec.get("name") or "",
             "status": rec.get("status") or "unknown",
+            # When the client last set that status: a fallback for "last active".
+            "status_at": rec.get("statusUpdatedAt"),
             "kind": rec.get("kind") or "",
             "tmux": rec.get("tmux") or "",
             # Remote Control's bridge id, when the session is connected. Maps
