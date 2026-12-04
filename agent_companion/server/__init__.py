@@ -97,9 +97,17 @@ def _send_clear_push(title: str, body: str, url: str, tag: str) -> bool:
     return push.store().send(title, body, url=url, tag=tag, actions=[]) > 0
 
 
+# This app reports to nobody, so the framework's own request telemetry is off.
+# It is not only unused: on 2026-12-04 a new opentelemetry-api release changed a
+# call FastAPI makes on every request, and a fresh install answered every page
+# with an error. An older FastAPI takes the argument and ignores it.
+NO_TELEMETRY = {"tracing": False, "metrics": False, "logs": False}
+
+
 def create_app(token: str | None = None, owner_key: str | None = None) -> FastAPI:
     """token: the hook's. owner_key: a key accepted without a file (tests)."""
-    app = FastAPI(title="agent-companion", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="agent-companion", docs_url=None, redoc_url=None, openapi_url=None,
+                  telemetry=NO_TELEMETRY)
     app.add_middleware(GzipTextMiddleware)
     app.state.token = auth.load_or_create_token() if token is None else token
     app.state.owner_hashes = frozenset([auth.hash_secret(owner_key)] if owner_key else [])
