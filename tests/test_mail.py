@@ -670,7 +670,14 @@ def test_a_refused_message_says_which_part_and_its_shape_never_its_words():
     from agent_companion.mail import validate
     good = {"id": "m1", "thread": "t1", "from": "Ann <ann@example.com>", "to": "bob@example.com"}
     assert validate.check_message(good) is not None and validate.why_refused(good) == ""
-    assert validate.why_refused(dict(good, to=["bob@example.com", "cy@example.com"])) == "to <list>"
+    # Several recipients as a list are as good as a string of them.
+    listed = dict(good, to=["bob@example.com", " Cy <cy@example.com> ", ""])
+    assert validate.why_refused(listed) == ""
+    assert validate.check_message(listed)["to"] == "bob@example.com, Cy <cy@example.com>"
+    assert validate.check_message(dict(good, to=[])) ["to"] == ""
+    for bad in (["bob@example.com", 7], ["bob@example.com", "not an address"], [["bob@example.com"]]):
+        assert validate.check_message(dict(good, to=bad)) is None
+        assert validate.why_refused(dict(good, to=bad)) == "to <list>"
     said = validate.why_refused(dict(good, to='"Last, First" <bob@example.com>'))
     assert said.startswith("to ") and "Last" not in said and "bob" not in said and "example" not in said
     assert validate.why_refused(dict(good, **{"from": "Ann Smith ann@example.com"})) == "from a+ a+ a+@a+.a+"
@@ -692,7 +699,7 @@ def test_the_drafters_skip_line_carries_the_reason(caplog):
         account = "owner"
 
         def list_new(self, since):
-            return [{"id": "m9", "from": "ann@example.com", "to": ["bob@example.com"]}]
+            return [{"id": "m9", "from": "ann@example.com", "to": ["bob@example.com", 7]}]
 
     with caplog.at_level(logging.WARNING):
         assert draft.run(Source()) == 0
