@@ -67,7 +67,10 @@ def _shape(v) -> str:
     digits 9, anything outside ASCII U, and runs collapse. Safe for a log."""
     if not isinstance(v, str):
         return f"<{type(v).__name__}>"
-    s = re.sub(r"[^\x00-\x7f]", "U", v)
+    # Mail is someone else's text: a line break or control character in it
+    # must not be able to start a log line of its own.
+    s = re.sub(r"[\x00-\x1f\x7f]", "^", v)
+    s = re.sub(r"[^\x00-\x7f]", "U", s)
     s = re.sub(r"[A-Za-z]", "a", s)
     s = re.sub(r"\d", "9", s)
     s = re.sub(r"a{2,}", "a+", s)
