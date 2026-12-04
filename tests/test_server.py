@@ -91,3 +91,16 @@ def test_the_token_is_made_once_and_private(tmp_path):
 def test_a_pairing_code_never_reaches_the_access_log():
     assert auth.redact_key("GET /api/mail?k=secret&x=1") == "GET /api/mail?k=REDACTED&x=1"
     assert auth.redact_key("GET /pair?code=ABCD2345") == "GET /pair?code=REDACTED"
+
+
+def test_the_app_switches_the_framework_telemetry_off():
+    from agent_companion import server
+
+    assert server.NO_TELEMETRY == {"tracing": False, "metrics": False, "logs": False}
+    app = server.create_app(token="t")
+    told = getattr(app, "_telemetry", None) or app.extra.get("telemetry")
+    assert told is not None
+    assert not any(told[k] for k in ("tracing", "metrics", "logs"))
+    native = getattr(app, "_native_telemetry", None)
+    if native is not None:   # a FastAPI that has it: nothing wraps a request
+        assert native.enabled() is False
