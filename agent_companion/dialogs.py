@@ -12,6 +12,7 @@ import hashlib
 import re
 import subprocess
 import time
+import unicodedata
 
 _OPTION = re.compile(r"^\s*(?:│\s*)?(❯\s*)?(\d{1,2})\.\s+(.*\S)\s*$")
 # Only a solid rule ends a dialog: a dotted rule can split a permission
@@ -23,10 +24,53 @@ _BOX = re.compile(r"^\s*│\s?")
 _CHECK = re.compile(r"^\[[ ✔✓x]\]\s*")
 _TERMINAL_ONLY = re.compile(r"^(?:Type something|Chat about this)\b", re.I)
 _NO = re.compile(r"^No\b", re.I)
+# A dialog's own box is drawn from the pane's left edge; a side panel's bar
+# stands well to the right of it.
+_PANEL_MIN_COLUMN = 20
+
+
+def _cells(line: str) -> dict[int, int]:
+    """Screen column of each ``│`` in a line, mapped to its place in the text.
+
+    A wide character (an emoji, a CJK letter) takes two columns and one place,
+    so a column is counted, never read off the text's index.
+    """
+    found, column = {}, 0
+    for index, char in enumerate(line):
+        if char == "│":
+            found[column] = index
+        if unicodedata.combining(char) or unicodedata.category(char) in ("Mn", "Me", "Cf"):
+            continue
+        column += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+    return found
+
+
+def _without_side_panel(screen: str) -> str:
+    """The screen left of a side panel, when the client has one open.
+
+    A client may draw a second column (a list of changed files, say) to the
+    right of the conversation, in the same pane, behind one ``│`` that runs
+    the pane's whole height.  Read whole, each line of a dialog then carries
+    the panel's words: its rule is no longer a rule, its question runs up
+    into the conversation and its choices are named with the panel's text.
+    """
+    rows = (screen or "").splitlines()
+    while rows and not rows[-1].strip():
+        rows.pop()
+    if len(rows) < 6:
+        return screen or ""
+    bars = [_cells(row) for row in rows]
+    low = bars[-min(12, len(bars)):]
+    for column in sorted(c for c in bars[-1] if c >= _PANEL_MIN_COLUMN):
+        if all(column in row for row in low) and sum(column in row for row in bars) >= 0.9 * len(bars):
+            return "\n".join(row[:found[column]] if column in found else row
+                             for row, found in zip(rows, bars))
+    return screen or ""
 
 
 def parse(screen: str) -> dict | None:
     """Return a bottom-of-pane dialog, or ``None`` when one is not drawn."""
+    screen = _without_side_panel(screen)
     lines = [ln.rstrip() for ln in (screen or "").splitlines() if ln.strip()]
     if not lines:
         return None
