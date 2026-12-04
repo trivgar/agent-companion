@@ -60,3 +60,38 @@ def check_message(m: dict) -> dict | None:
     return {"id": str(m["id"]), "thread": thread, "from": frm.strip(), "to": to.strip(),
             "subject": clean_subject(m.get("subject")), "date": _CTRL.sub(" ", str(m.get("date") or ""))[:32],
             "snippet": _CTRL.sub(" ", str(m.get("snippet") or ""))[:300]}
+
+
+def _shape(v) -> str:
+    """How a value is built, with nothing of what it says: letters become a,
+    digits 9, anything outside ASCII U, and runs collapse. Safe for a log."""
+    if not isinstance(v, str):
+        return f"<{type(v).__name__}>"
+    s = re.sub(r"[^\x00-\x7f]", "U", v)
+    s = re.sub(r"[A-Za-z]", "a", s)
+    s = re.sub(r"\d", "9", s)
+    s = re.sub(r"a{2,}", "a+", s)
+    s = re.sub(r"9{2,}", "9+", s)
+    s = re.sub(r"U{2,}", "U+", s)
+    return s[:80]
+
+
+def why_refused(m) -> str:
+    """Which part of a listed message check_message() refuses, with its shape
+    and never its words: "to <list>", "from a+ a+ <a+@a+.a+", "" when it passes.
+    A skipped message used to be logged by id alone, hour after hour, with
+    nothing to say what was wrong with it."""
+    if not isinstance(m, dict):
+        return f"message {_shape(m)}"
+    if not valid_id(str(m.get("id") or "")):
+        return f"id {_shape(m.get('id'))}"
+    thread = m.get("thread") or m.get("id")
+    if not valid_id(str(thread)):
+        return f"thread {_shape(thread)}"
+    frm, to = m.get("from"), m.get("to")
+    if not valid_address(str(frm or "")):
+        return f"from {_shape(frm)}"
+    if to and not valid_to(str(to)):
+        return f"to {_shape(to)}"
+    return ""
+

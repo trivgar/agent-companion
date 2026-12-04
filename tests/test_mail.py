@@ -664,3 +664,34 @@ def test_imap_module_has_no_delivery_code():
     assert "smtp" not in code
     assert "send" not in code
     assert ".append(" in code
+
+
+def test_a_refused_message_says_which_part_and_its_shape_never_its_words():
+    from agent_companion.mail import validate
+    good = {"id": "m1", "thread": "t1", "from": "Ann <ann@example.com>", "to": "bob@example.com"}
+    assert validate.check_message(good) is not None and validate.why_refused(good) == ""
+    assert validate.why_refused(dict(good, to=["bob@example.com", "cy@example.com"])) == "to <list>"
+    said = validate.why_refused(dict(good, to='"Last, First" <bob@example.com>'))
+    assert said.startswith("to ") and "Last" not in said and "bob" not in said and "example" not in said
+    assert validate.why_refused(dict(good, **{"from": "Ann Smith ann@example.com"})) == "from a+ a+ a+@a+.a+"
+    assert validate.why_refused(dict(good, thread="t 1")) == "thread a 9"
+    assert validate.why_refused(dict(good, id="")) .startswith("id ")
+    assert validate.why_refused("nope") == "message a+"
+    # Every message check_message() refuses is given a reason, and none it accepts.
+    for odd in (dict(good, to="x"), dict(good, **{"from": ""}), dict(good, thread="é")):
+        assert validate.check_message(odd) is None and validate.why_refused(odd)
+
+
+def test_the_drafters_skip_line_carries_the_reason(caplog):
+    import logging
+    from agent_companion.mail import draft
+
+    class Source:
+        account = "owner"
+
+        def list_new(self, since):
+            return [{"id": "m9", "from": "ann@example.com", "to": ["bob@example.com"]}]
+
+    with caplog.at_level(logging.WARNING):
+        assert draft.run(Source()) == 0
+    assert "'m9' (to <list>)" in caplog.text
