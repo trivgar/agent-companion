@@ -132,6 +132,22 @@ def _started(ms) -> float | None:
     return ms / 1000.0
 
 
+def _epoch_at(value) -> float | None:
+    """An epoch value in seconds or milliseconds, or an ISO time, as seconds."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if value <= 0:
+            return None
+        return float(value) / 1000 if value > 100_000_000_000 else float(value)
+    if isinstance(value, str):
+        try:
+            return _epoch_at(float(value))
+        except ValueError:
+            return _iso_epoch(value)
+    return None
+
+
 def is_child_session(s: dict, panes: dict[str, int], spawned: bool | None = None) -> bool:
     """Did Claude Code spawn this, rather than you starting it?
 
@@ -332,6 +348,21 @@ class SessionReader:
         except OSError:
             return 0.0
 
+    @staticmethod
+    def _activity_time(s: dict, t: dict) -> float:
+        """When the session last did anything: the newest dated line of its
+        transcript, then the registry's status time, then the file's time.
+
+        Never the file's time first: the client touches a live transcript
+        about hourly and writes nothing, so by it no session is ever idle.
+        """
+        times = [_epoch_at(t.get(key))
+                 for key in ("last_line_at", "last_prompt_at", "last_reply_at", "last_call_at")]
+        times = [at for at in times if at is not None]
+        if times:
+            return max(times)
+        return _epoch_at(s.get("status_at")) or _epoch_at(t.get("mtime")) or 0.0
+
     def snapshot(self) -> list[dict]:
         """One read at a time. The endpoints run on a thread pool (sessions,
         messages, the note relay, and anything asking whether you are at the
@@ -429,6 +460,7 @@ class SessionReader:
             used = t["context_used"]
             last_reply_at = t.get("last_reply_at")
             last_call_at = t.get("last_call_at")
+            activity_time = self._activity_time(s, t)
             cache = None
             cache_at = last_call_at if last_call_at is not None else last_reply_at
             if cache_at is not None and used is not None:
@@ -444,8 +476,8 @@ class SessionReader:
                     "warm_usd": round(warm, 2) if warm is not None else None,
                 }
             # Blocked only while the permission marker is newer than the last
-            # transcript write; answering the prompt clears it implicitly.
-            waiting = self._waiting_since(s["pid"]) > t["mtime"] > 0
+            # activity; answering the prompt clears it implicitly.
+            waiting = self._waiting_since(s["pid"]) > activity_time > 0
             # Who started it. The process tree first: the nearest live
             # session above it. Only when there is none is the environment
             # asked whether it is a job, since a detached job has no session
@@ -509,7 +541,7 @@ class SessionReader:
                 # "cli" when you started it; an SDK host says "sdk-cli".
                 "entrypoint": s.get("entrypoint") or "",
                 "backend": "claude",
-                "last_activity": round(now - t["mtime"], 1) if t["mtime"] else None,
+                "last_activity": round(now - activity_time, 1) if activity_time else None,
             })
         if self._codex:
             try:

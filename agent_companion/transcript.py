@@ -87,6 +87,10 @@ class _State:
     # Every main-thread assistant API call refreshes the prompt cache, even
     # when it only contains tool_use blocks and did not write text to us.
     last_call_at: float = 0.0
+    # The newest time on any line: when the session last did anything at all
+    # (a tool result, a refusal, a reply).  The file's own time is no guide:
+    # the client touches a live transcript about hourly and writes nothing.
+    last_line_at: float = 0.0
     last_reply: str = ""
     # The last cache creation tells us how long the current prompt cache lasts.
     # Claude Code normally uses one hour; keep that conservative default when
@@ -98,7 +102,7 @@ class _State:
 def _empty() -> dict:
     return {
         "tokens": _zero_tokens(), "model": "", "context_used": 0, "title": "",
-        "last_prompt": "", "last_prompt_at": None, "last_reply_at": None, "last_call_at": None, "last_reply": "", "cache_ttl_s": 3600, "permission_mode": "", "mtime": 0.0,
+        "last_prompt": "", "last_prompt_at": None, "last_reply_at": None, "last_call_at": None, "last_line_at": None, "last_reply": "", "cache_ttl_s": 3600, "permission_mode": "", "mtime": 0.0,
     }
 
 
@@ -143,6 +147,7 @@ class TranscriptReader:
             "last_prompt_at": s.last_prompt_at or None,
             "last_reply_at": s.last_reply_at or None,
             "last_call_at": s.last_call_at or None,
+            "last_line_at": s.last_line_at or None,
             "last_reply": s.last_reply,
             "cache_ttl_s": s.cache_ttl_s,
             "permission_mode": s.permission_mode,
@@ -160,6 +165,8 @@ class TranscriptReader:
                 continue
             if not isinstance(rec, dict):
                 continue
+            if rec.get("timestamp"):
+                s.last_line_at = max(s.last_line_at, _epoch(rec.get("timestamp")))
 
             kind = rec.get("type")
             if kind == "ai-title" and rec.get("aiTitle"):
