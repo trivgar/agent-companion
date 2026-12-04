@@ -677,6 +677,8 @@ def test_a_refused_message_says_which_part_and_its_shape_never_its_words():
     assert validate.why_refused(dict(good, thread="t 1")) == "thread a 9"
     assert validate.why_refused(dict(good, id="")) .startswith("id ")
     assert validate.why_refused("nope") == "message a+"
+    forged = validate.why_refused(dict(good, to="x\n2026-01-01 MAIL approve rc=0\r\x1b[2J"))
+    assert not any(ch in forged for ch in "\n\r\x1b") and forged.startswith("to a^9+-9+-9+ a+ a+ a+=9^^[9a")
     # Every message check_message() refuses is given a reason, and none it accepts.
     for odd in (dict(good, to="x"), dict(good, **{"from": ""}), dict(good, thread="é")):
         assert validate.check_message(odd) is None and validate.why_refused(odd)
