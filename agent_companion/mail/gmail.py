@@ -15,6 +15,7 @@ over schemas and calls nothing.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 
@@ -59,6 +60,36 @@ _APPROVER_PREAMBLE = (
     "Answer with exactly what is asked, no preamble.\n\n")
 
 
+HOURS_MAX = 24
+
+
+def _window(since: float, now: float | None = None) -> str:
+    """The words that bound a listing. A recent watermark asks only for the hours
+    since it (one extra, for the overlap): the model then retypes a few messages,
+    not the whole day's, and the pass reads only those. Gmail's `after:` takes a
+    day, never a time, so an older watermark still asks by day."""
+    now = time.time() if now is None else now
+    hours = math.ceil((now - since) / 3600) + 1 if since else HOURS_MAX + 1
+    if 1 <= hours <= HOURS_MAX:
+        return (f"in the last {hours} hours: call search_threads with exactly the query "
+                f"`newer_than:{hours}h` and add nothing to it")
+    day = time.strftime("%Y/%m/%d", time.localtime(since or now - 2 * 86400))
+    return f"since {day}"
+
+
+def _ask(prompt: str, opener: str):
+    """One read-only question, answered as JSON. The model retypes mail by hand and
+    now and then slips (a broken escape, an answer with no JSON, a call it only
+    typed): asking again costs one short run, failing costs the owner an hour. A run
+    that never started or timed out is not asked twice."""
+    try:
+        return _json(claude.run(prompt, drafter_allowed_tools(), need_tools=PREFIX), opener)
+    except RuntimeError as exc:
+        if str(exc).startswith(("claude did not run", "claude exited")):
+            raise
+    return _json(claude.run(prompt, drafter_allowed_tools(), need_tools=PREFIX), opener)
+
+
 class GmailSource:
     name = "gmail"
 
@@ -67,25 +98,21 @@ class GmailSource:
         self.last_unthreaded = False
 
     def list_new(self, since: float) -> list[dict]:
-        day = time.strftime("%Y/%m/%d", time.localtime(since or time.time() - 2 * 86400))
-        out = claude.run(
+        out = _ask(
             _PREAMBLE
-            + f"List the messages that arrived in the owner's Gmail since {day}, newest first, at most 40. "
+            + f"List the messages that arrived in the owner's Gmail {_window(since)}, newest first, at most 40. "
               "Leave out any thread whose newest message carries the SENT label (the owner has already "
               "answered it). Reply with a JSON array and nothing else, one object per message: "
-              '{"id","thread","from","to","subject","date","snippet"}. Empty array if none.',
-            drafter_allowed_tools(), need_tools=PREFIX)
-        return [m for m in _json(out, "[") if isinstance(m, dict) and m.get("id")]
+              '{"id","thread","from","to","subject","date","snippet"}. Empty array if none.', "[")
+        return [m for m in out if isinstance(m, dict) and m.get("id")]
 
     def read(self, msg_id: str) -> dict:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", msg_id):
             raise ValueError("not a message id")
-        out = claude.run(
+        return _ask(
             _PREAMBLE + f"Read the message with id {msg_id}. Reply with one JSON object and nothing else: "
             '{"id","thread","from","to","subject","date","body"} where body is the plain text of the '
-            "message, without quoted history.",
-            drafter_allowed_tools(), need_tools=PREFIX)
-        return _json(out, "{")
+            "message, without quoted history.", "{")
 
     def create_draft(self, thread_id: str, to: str, subject: str, body: str, *, reply_to: str = "") -> str:
         self.last_unthreaded = False
