@@ -163,6 +163,10 @@ def test_chat_card_actions_post_the_selected_session_and_show_status(base, page,
 
     page.on("request", capture)
     page.goto(f"{url}/?view=chat")
+    # End is drawn before the session list arrives (the other three wait for
+    # an idle session to show at all): a click that early answers "pick a
+    # session first" and posts nothing. A slow runner lost that race once.
+    page.wait_for_selector("#chat-to option[value=Ada]", state="attached")
     page.wait_for_selector(button, state="visible")
     if button in ("#chat-end", "#chat-clear"):
         page.once("dialog", lambda dialog: dialog.accept())
