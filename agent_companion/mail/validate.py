@@ -49,12 +49,26 @@ def clean_subject(v) -> str:
     return " ".join(s.split())[:SUBJECT_MAX]
 
 
+def _to_text(v) -> str:
+    """The recipients as the one comma-separated string the rest expects.
+
+    A model that lists mail writes several recipients as a JSON array as often
+    as a string: every such message was refused, hour after hour, and never
+    drafted. A list of strings is joined; each address is still checked by
+    valid_to(), and anything that is not a string makes the whole value fail."""
+    if isinstance(v, (list, tuple)):
+        if not all(isinstance(part, str) for part in v):
+            return "\x00"            # never a valid recipient list
+        return ", ".join(part.strip() for part in v if part.strip())
+    return str(v or "")
+
+
 def check_message(m: dict) -> dict | None:
     """The cleaned metadata of a listed message, or None if any part fails."""
     if not isinstance(m, dict) or not valid_id(str(m.get("id") or "")):
         return None
     thread = str(m.get("thread") or m.get("id"))
-    frm, to = str(m.get("from") or ""), str(m.get("to") or "")
+    frm, to = str(m.get("from") or ""), _to_text(m.get("to"))
     if not valid_id(thread) or not valid_address(frm) or (to and not valid_to(to)):
         return None
     return {"id": str(m["id"]), "thread": thread, "from": frm.strip(), "to": to.strip(),
@@ -94,7 +108,7 @@ def why_refused(m) -> str:
     frm, to = m.get("from"), m.get("to")
     if not valid_address(str(frm or "")):
         return f"from {_shape(frm)}"
-    if to and not valid_to(str(to)):
+    if to and not valid_to(_to_text(to)):
         return f"to {_shape(to)}"
     return ""
 
