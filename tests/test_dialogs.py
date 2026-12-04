@@ -279,3 +279,54 @@ def test_a_dialog_that_goes_a_beat_late_is_still_answered():
     run = Pane(SWITCH)
     ok, why = dialogs.answer(TARGET, key, 1, run=run, sleep=lambda seconds: None, in_front=front)
     assert not ok and run.keys == ["Enter"] and "still up" in why
+
+
+def _beside_a_panel(left: str, width: int = 60) -> str:
+    """A screen whose every row has a side panel drawn to the right of it."""
+    panel = ["13 files changed", "src/one.py", "─" * 30, "New file not yet staged.", ""]
+    rows = []
+    for i, row in enumerate(left.splitlines()):
+        # A wide character takes two columns, so its row is padded one short.
+        pad = width - len(row) - sum(ch == "🔊" for ch in row)
+        rows.append(row + " " * pad + "│" + panel[i % len(panel)])
+    return "\n".join(rows) + "\n"
+
+
+PAUSED = f"""  Earlier words of the conversation.
+  1. A numbered line of the conversation
+  🔊 A spoken line with a wide character.
+
+❯ Do the next thing
+
+{"─" * 60}
+  Session paused
+
+  The session was flagged. Edit and retry, or continue
+  with the other model.
+
+  ❯ 1. Switch to the other model
+    2. Edit prompt and retry
+"""
+
+
+def test_a_dialog_beside_a_side_panel_reads_without_the_panels_words():
+    plain = dialogs.parse(PAUSED)
+    beside = dialogs.parse(_beside_a_panel(PAUSED))
+    assert plain and beside
+    assert beside["question"].startswith("Session paused")
+    assert "conversation" not in beside["question"] and "staged" not in beside["question"]
+    assert [o["label"] for o in beside["options"]] == ["Switch to the other model", "Edit prompt and retry"]
+    assert beside["cut"] is False
+    # The panel scrolls on its own: the dialog stays the same dialog.
+    assert beside["key"] == plain["key"]
+    assert dialogs.answerable(beside, 1)
+
+
+def test_a_bar_that_does_not_run_the_panes_height_is_not_a_panel():
+    boxed = "\n".join(["  Words of the conversation that run on for a while.",
+                       "  More words.", "─" * 60,
+                       "  │ A boxed question, with a bar inside it        │ and more",
+                       "  ❯ 1. Yes                                        │ kept",
+                       "    2. No"]) + "\n"
+    got = dialogs.parse(boxed)
+    assert got and got["options"][0]["label"].endswith("kept")
