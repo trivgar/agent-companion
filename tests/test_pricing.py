@@ -1,3 +1,5 @@
+import pytest
+
 from agent_companion.pricing import (
     cache_read_multiplier, context_limit, cost_usd, is_priced, rewarm_usd,
     warm_usd,
@@ -14,6 +16,18 @@ def test_opus_input_and_output():
 def test_sonnet_is_cheaper_than_opus():
     t = {"input": 1_000_000}
     assert cost_usd("claude-sonnet-5", t) < cost_usd("claude-opus-5", t)
+
+
+@pytest.mark.parametrize("model, input_rate, output_rate, cache_read_rate", [
+    ("claude-opus-5-6", 4.00, 20.00, 0.20),
+    ("claude-sonnet-5-6", 2.00, 10.00, 0.10),
+])
+def test_opus_and_sonnet_5_6_rates(model, input_rate, output_rate, cache_read_rate):
+    for model_id in (model, model + "[1m]"):
+        assert cost_usd(model_id, {"input": 1_000_000}) == input_rate
+        assert cost_usd(model_id, {"output": 1_000_000}) == output_rate
+        assert cost_usd(model_id, {"cache_read": 1_000_000}) == cache_read_rate
+        assert context_limit(model_id) == 1_000_000
 
 
 def test_sonnet_4_6_is_priced_apart_from_sonnet_5():

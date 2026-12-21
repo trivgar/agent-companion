@@ -9,13 +9,15 @@ The 5.5 rows came from the same page on 2026-10-18, and the 5.2 rows on
 row (a quarter too much, cache reads at 4x). Until then Opus 5.5 fell
 through to the Opus 5 row by prefix (a quarter too much, and cache reads at
 2.5x), Sonnet 5.5 read cache at twice its rate, and Haiku 5.5 was unpriced.
+The Opus 5.6 and Sonnet 5.6 rows came from the same page on 2026-12-21.
 This file is the ONLY place rates appear.
 
 Caching, which dominates the bill in a long agent session:
 
-* Cache reads bill at 0.1x the input rate -- except Fable 5.1 and Mythos
-  5.1 at 0.025x ($0.25/MTok), Fable 5.2 and Mythos 5.2 at 0.025x ($0.20/MTok), and Opus 5.5 and Sonnet 5.5 at 0.05x ($0.20 and
-  $0.10/MTok).
+* Cache reads usually bill at 0.1x the input rate. For Fable and Mythos
+  versions 5.1 and 5.2, the rate is 0.025x ($0.25 and $0.20/MTok respectively).
+  For Opus and Sonnet versions 5.5 and 5.6, the rate is 0.05x ($0.20/MTok
+  for Opus and $0.10/MTok for Sonnet).
 * Cache writes bill at 1.25x for the 5-minute TTL and 2x for the 1-hour TTL.
   Claude Code writes at the 1-HOUR TTL, so assuming 1.25x under-bills real
   sessions by 1.6x. The transcript does record which: `usage.cache_creation`
@@ -44,11 +46,13 @@ RATES: dict[str, tuple[float, float, int]] = {
     "claude-fable-5-1":  (10.00, 50.00, 1_000_000),
     "claude-mythos-5-1": (10.00, 50.00, 1_000_000),
     "claude-fable-5":    (10.00, 50.00, 1_000_000),
+    "claude-opus-5-6":   (4.00, 20.00, 1_000_000),
     "claude-opus-5-5":   (4.00, 20.00, 1_000_000),
     "claude-opus-5":     (5.00, 25.00, 1_000_000),
     "claude-opus-4-8":   (5.00, 25.00, 1_000_000),
     "claude-opus-4-7":   (5.00, 25.00, 1_000_000),
     "claude-opus-4-6":   (5.00, 25.00, 1_000_000),
+    "claude-sonnet-5-6": (2.00, 10.00, 1_000_000),
     "claude-sonnet-5-5": (2.00, 10.00, 1_000_000),
     "claude-sonnet-5":   (2.00, 10.00, 1_000_000),
     "claude-sonnet-4-6": (3.00, 15.00, 1_000_000),
@@ -70,7 +74,9 @@ CACHE_READ_MULTIPLIERS: dict[str, float] = {
     "claude-mythos-5-2": 0.025,
     "claude-fable-5-1":  0.025,
     "claude-mythos-5-1": 0.025,
+    "claude-opus-5-6":   0.05,
     "claude-opus-5-5":   0.05,
+    "claude-sonnet-5-6": 0.05,
     "claude-sonnet-5-5": 0.05,
 }
 
