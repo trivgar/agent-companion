@@ -765,6 +765,27 @@ def test_prompts_and_his_answers_are_logged(tmp_path):
     assert ans["answer"] == "deny" and ans["what"] == "Send to recipient: On my way"
 
 
+def test_an_answer_that_allows_the_app_for_the_job_says_so_in_the_log(tmp_path):
+    r = make(tmp_path)
+    register(r)
+
+    async def go():
+        _, jid = await started(r)
+        for cmd_id, extra in (("c-000001", {"answer": "allow", "scope": "app", "app": "Example Player" + "x" * 200}),
+                              ("c-000002", {"answer": "allow"}),
+                              ("c-000003", {"answer": "deny", "scope": "app", "app": "Example Player"}),
+                              ("c-000004", {"answer": "allow", "scope": "everything", "app": "Example Player"})):
+            r.event({"device_id": DID, "job": jid, "kind": "prompt", "cmd_id": cmd_id, "what": "Tap a picture"})
+            r.event({"device_id": DID, "job": jid, "kind": "answer", "cmd_id": cmd_id, **extra})
+        return jid
+    jid = asyncio.run(go())
+    app, once, denied, odd = [x for x in rows(r, jid) if x.get("event") == "answer"]
+    assert app["answer"] == "allow" and app["scope"] == "app"
+    assert app["app"].startswith("Example Player") and len(app["app"]) == 80
+    for row in (once, denied, odd):      # one action, a refusal, a scope nobody defined
+        assert "scope" not in row and "app" not in row
+
+
 def test_a_screenshot_is_kept_private_and_a_bad_one_refused(tmp_path):
     r = make(tmp_path)
     register(r)

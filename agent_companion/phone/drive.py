@@ -751,6 +751,9 @@ class Relay:
             row.update(cmd_id=str(body.get("cmd_id") or "")[:40],
                        answer=answer if answer in ("allow", "deny", "timeout") else "deny",
                        what=(job.get("prompt") or {}).get("what") or what)
+            if row["answer"] == "allow" and body.get("scope") == "app":
+                # Allowed for the rest of the job in that one app, not for one action.
+                row.update(scope="app", app=str(body.get("app") or "")[:80])
             job.update(prompt=None, last_cmd=now)
         elif kind == "your_turn":
             job["your_turn"] = {"what": what or "a password or code", "at": now}
