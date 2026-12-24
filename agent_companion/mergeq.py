@@ -626,18 +626,23 @@ class Merger:
     def _merge(self, e: dict) -> Optional[list[str]]:
         """Merge one entry into the tree. None when it went in, else the files in conflict."""
         name, email = self.identity
-        r = subprocess.run(["git", "-C", str(self.tree), "-c", f"user.name={name}", "-c", f"user.email={email}",
-                            "merge", "--no-ff", "-m", f"Merge {e['branch']} (merge queue)", e["sha"]],
-                           capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                           env={**os.environ, "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
-                                "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email,
-                                "GIT_TERMINAL_PROMPT": "0"})
-        if r.returncode == 0:
-            return None
-        files = git(self.tree, "diff", "--name-only", "--diff-filter=U", check=False).split()
-        git(self.tree, "merge", "--abort", check=False)
-        git(self.tree, "reset", "--hard", "HEAD", check=False)
-        return files or ["(merge failed: " + (r.stderr or r.stdout).strip()[:200] + ")"]
+        # On a network or Windows mount git can fail its first merge in a new
+        # tree ("stash failed") even after a refresh, and succeed on the next.
+        # A real conflict names its files and is never retried.
+        for last in (False, True):
+            r = subprocess.run(["git", "-C", str(self.tree), "-c", f"user.name={name}", "-c", f"user.email={email}",
+                                "merge", "--no-ff", "-m", f"Merge {e['branch']} (merge queue)", e["sha"]],
+                               capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                               env={**os.environ, "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+                                    "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email,
+                                    "GIT_TERMINAL_PROMPT": "0"})
+            if r.returncode == 0:
+                return None
+            files = git(self.tree, "diff", "--name-only", "--diff-filter=U", check=False).split()
+            git(self.tree, "merge", "--abort", check=False)
+            git(self.tree, "reset", "--hard", "HEAD", check=False)
+            if files or last or "stash failed" not in r.stderr:
+                return files or ["(merge failed: " + (r.stderr or r.stdout).strip()[:200] + ")"]
 
     def _master_ready(self) -> Optional[str]:
         """Why the base branch cannot be moved in the live checkout now, or None."""

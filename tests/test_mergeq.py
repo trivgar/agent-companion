@@ -265,6 +265,25 @@ def test_a_fresh_tree_has_its_index_refreshed_before_the_first_merge(world, monk
     assert ("update-index", "-q") in calls[calls.index(("worktree", "add")):]
 
 
+@pytest.mark.parametrize("failures,state,tries", [(1, "merged", 2), (9, "conflict", 2)])
+def test_a_failed_stash_is_retried_once(world, monkeypatch, failures, state, tries):
+    real, merges = mergeq.subprocess.run, []
+
+    def run(cmd, *a, **k):
+        if "merge" in cmd and "--no-ff" in cmd:
+            merges.append(cmd)
+            if len(merges) <= failures:
+                return mergeq.subprocess.CompletedProcess(cmd, 128, "", "fatal: stash failed\n")
+        return real(cmd, *a, **k)
+
+    monkeypatch.setattr(mergeq.subprocess, "run", run)
+    world.queue("feat/a", {"a.txt": "a\n"})
+    world.go()
+    assert world.store.last()["outcomes"][0]["state"] == state
+    assert len(merges) == tries
+    assert world.origin_has("a.txt") == (state == "merged")
+
+
 def test_pinned_sha_ignores_later_commits(world):
     wt, sha = world.queue("feat/a", {"a.txt": "a\n"})
     (wt / "late.txt").write_text("late\n")
