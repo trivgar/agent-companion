@@ -257,6 +257,14 @@ def test_conflict_is_dropped_and_reported(world):
     assert world.notes == []          # our own problem files nothing to the other side
 
 
+def test_a_fresh_tree_has_its_index_refreshed_before_the_first_merge(world, monkeypatch):
+    calls, real = [], mergeq.git
+    monkeypatch.setattr(mergeq, "git", lambda cwd, *a, **k: calls.append(a[:2]) or real(cwd, *a, **k))
+    world.queue("feat/a", {"a.txt": "a\n"})
+    assert world.go() == 0
+    assert ("update-index", "-q") in calls[calls.index(("worktree", "add")):]
+
+
 def test_pinned_sha_ignores_later_commits(world):
     wt, sha = world.queue("feat/a", {"a.txt": "a\n"})
     (wt / "late.txt").write_text("late\n")

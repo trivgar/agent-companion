@@ -613,6 +613,9 @@ class Merger:
         if self.file_mode:
             git(self.repo, "config", "extensions.worktreeConfig", "true")
             git(self.tree, "config", "--worktree", "core.fileMode", "true")
+        # On a network or Windows mount a new checkout's index can be stale at
+        # once, and the first merge into it then fails with "stash failed".
+        git(self.tree, "update-index", "-q", "--refresh", check=False)
 
     def _drop_tree(self) -> None:
         if self.tree.exists():
