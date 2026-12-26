@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import re
 import subprocess
+import threading
 import time
 import unicodedata
 
@@ -30,6 +31,18 @@ _PANEL_MIN_COLUMN = 20
 _TALL_ROWS = 200
 _WINDOW_FORMAT = ("#{session_attached}|#{window_panes}|#{alternate_on}|#{window_width}|"
                   "#{window_height}|#{@dialog-height}|#{@dialog-tried}")
+# A person who opens the session while its window is tall gets their own
+# terminal's size at once, whether or not anything reads the pane again.
+_ATTACH_HOOK = "client-attached[77]"
+# The roster and an open chat read the same pane. One must not restore the
+# window while the other still waits for its redraw.
+_READING: dict[str, threading.Lock] = {}
+_READING_GUARD = threading.Lock()
+
+
+def _reading(pane: str) -> threading.Lock:
+    with _READING_GUARD:
+        return _READING.setdefault(pane, threading.Lock())
 
 
 def _cells(line: str) -> dict[int, int]:
@@ -155,6 +168,7 @@ def settle(pane: str, run=subprocess.run) -> None:
     if _tmux(run, "resize-window", "-t", pane, "-y", saved) is None:
         return
     if _tmux(run, "set-option", "-wu", "-t", pane, "window-size") is not None:
+        _tmux(run, "set-hook", "-u", "-t", pane, _ATTACH_HOOK)
         _tmux(run, "set-option", "-wu", "-t", pane, "@dialog-height")
 
 
@@ -189,7 +203,8 @@ def _read_dialog(pane: str, run, sleep) -> dict | None:
             return dialog
     elif not re.fullmatch(r"[1-9][0-9]*", saved):
         return dialog
-    if _tmux(run, "resize-window", "-t", pane, "-x", str(width), "-y", str(_TALL_ROWS)) is None:
+    if (_tmux(run, "set-hook", "-t", pane, _ATTACH_HOOK, "set-option -wu window-size") is None
+            or _tmux(run, "resize-window", "-t", pane, "-x", str(width), "-y", str(_TALL_ROWS)) is None):
         settle(pane, run)
         return dialog
     for _ in range(8):
@@ -216,7 +231,8 @@ def read(target: dict, run=subprocess.run, sleep=time.sleep) -> dict | None:
     """The dialog now drawn in a target pane, with answerable choices marked."""
     if not target.get("pane"):
         return None
-    dialog = _read_dialog(target["pane"], run, sleep)
+    with _reading(target["pane"]):
+        dialog = _read_dialog(target["pane"], run, sleep)
     if dialog:
         for option in dialog["options"]:
             option["ok"] = answerable(dialog, option["n"])

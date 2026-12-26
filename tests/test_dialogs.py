@@ -1,10 +1,15 @@
 """Terminal dialogs read from panes and answered conservatively."""
+import fcntl
 import json
 import os
+import pty
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
+import threading
 import time
 import uuid
 
@@ -201,7 +206,7 @@ class Window:
         self.short, self.tall = short, tall
         self.attached, self.panes, self.alternate = attached, panes, alternate
         self.width, self.height = 96, height
-        self.options = {}
+        self.options, self.hook = {}, False
         self.calls, self.keys, self.sizes, self.redraws = [], [], [], []
 
     def __call__(self, args, **kwargs):
@@ -241,6 +246,8 @@ class Window:
                 if "o" in flags and name in self.options:
                     raise subprocess.CalledProcessError(1, args)
                 self.options[name] = value
+        elif command == "set-hook":
+            self.hook = "-u" not in args
         elif command == "send-keys":
             self.keys.append(args[-1])
             self.short = self.tall = IDLE
@@ -314,6 +321,32 @@ def test_read_restores_when_the_dialog_goes_or_a_client_attaches(attached):
     else:
         assert dialog is None
     assert run.sizes == [(96, 200), (96, 18)] and not run.options and not run.keys
+
+
+def test_two_readers_never_restore_the_window_under_each_other():
+    run = Window()
+    run.redraws = ["", ""]                      # blank while the client redraws
+    entered, got = threading.Event(), []
+
+    def slow(seconds):
+        entered.set()
+        time.sleep(0.05)
+
+    first = threading.Thread(target=lambda: got.append(dialogs.read(TARGET, run=run, sleep=slow)))
+    first.start()
+    assert entered.wait(5)
+    got.append(dialogs.read(TARGET, run=run, sleep=slow))
+    first.join(5)
+    assert [d["cut"] for d in got] == [False, False]
+    assert run.sizes == [(96, 200)] and "@dialog-tried" not in run.options
+
+
+def test_the_attach_hook_is_set_only_while_the_window_is_tall():
+    run = Window()
+    dialogs.read(TARGET, run=run, sleep=lambda s: None)
+    assert run.hook
+    dialogs.settle(TARGET["pane"], run=run)
+    assert not run.hook
 
 
 def test_the_first_saved_height_wins_and_settling_twice_is_safe():
@@ -405,7 +438,25 @@ while True:
             dialog = dialogs.read({"pane": pane}, run=run)
             assert dialog["question"].startswith("Command") and dialog["options"][0]["ok"]
             assert tmux("display-message", "-p", "-t", pane, "#{window_width} #{window_height}") == "96 200"
+            # Someone opens the session: no read needed, their terminal's size rules.
+            master, slave = pty.openpty()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            client = subprocess.Popen([*server, "attach", "-t", pane], env=dict(env, TERM="xterm"),
+                                      stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+            try:
+                for _ in range(100):
+                    size = tmux("display-message", "-p", "-t", pane, "#{window_width}x#{window_height}")
+                    if size.startswith("80x"):
+                        break
+                    time.sleep(0.05)
+                assert size in ("80x23", "80x24"), size
+            finally:
+                client.kill()
+                client.wait(5)
+                os.close(master)
+                os.close(slave)
             dialogs.settle(pane, run=run)
+            assert "77" not in tmux("show-hooks", "-t", pane, "client-attached")
             assert tmux("display-message", "-p", "-t", pane, "#{window_height}|#{@dialog-height}") == "11|"
             assert tmux("show-options", "-wqv", "-t", pane, "window-size") == ""
         finally:
