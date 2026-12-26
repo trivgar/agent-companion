@@ -1,5 +1,17 @@
 """Terminal dialogs read from panes and answered conservatively."""
+import fcntl
 import json
+import os
+import pty
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import uuid
 
 import pytest
 
@@ -80,6 +92,8 @@ PERMISSION_CUT = f""" │ an account identifier may leave this machine.
    2. No
  Esc to cancel · Tab to amend
 """
+
+PERMISSION_WHOLE = f"{RULE}\n Command\n │ apply --answer x\n" + PERMISSION_CUT
 
 IDLE = f"""● Done. Here is the summary.
   All checks passed.
@@ -182,6 +196,271 @@ class Pane:
 
 TARGET = {"pane": "%9", "pid": 42}
 front = lambda pid, pane, run=None: (True, "")  # noqa: E731
+
+
+class Window:
+    """A detached tmux window whose client redraws after a resize."""
+
+    def __init__(self, short=PERMISSION_CUT, tall=PERMISSION_WHOLE, *, attached=0,
+                 panes=1, alternate=1, height=18):
+        self.short, self.tall = short, tall
+        self.attached, self.panes, self.alternate = attached, panes, alternate
+        self.width, self.height = 96, height
+        self.options, self.hook = {}, False
+        self.calls, self.keys, self.sizes, self.redraws = [], [], [], []
+
+    def __call__(self, args, **kwargs):
+        assert kwargs["timeout"] > 0
+        assert args[0] == "tmux" and args[args.index("-t") + 1] == TARGET["pane"]
+        command = args[1]
+        self.calls.append(command)
+        out = ""
+        if command == "capture-pane":
+            if self.height == 200:
+                out = self.redraws.pop(0) if self.redraws else self.tall
+            else:
+                out = self.short
+        elif command == "display-message":
+            assert "-p" in args
+            out = args[-1] + "\n"
+            for name, value in {"session_attached": self.attached, "window_panes": self.panes,
+                                "alternate_on": self.alternate, "window_width": self.width,
+                                "window_height": self.height, "@dialog-height": "",
+                                "@dialog-tried": "", **self.options}.items():
+                out = out.replace("#{" + name + "}", str(value))
+        elif command == "resize-window":
+            if "-x" in args:
+                self.width = int(args[args.index("-x") + 1])
+            self.height = int(args[args.index("-y") + 1])
+            if self.height == 200:
+                assert self.options.get("@dialog-height") and "-x" in args
+            self.sizes.append((self.width, self.height))
+            self.options["window-size"] = "manual"
+        elif command == "set-option":
+            flags = "".join(arg for arg in args if arg.startswith("-"))
+            assert "w" in flags
+            if "u" in flags:
+                self.options.pop(args[-1], None)
+            else:
+                name, value = args[-2:]
+                if "o" in flags and name in self.options:
+                    raise subprocess.CalledProcessError(1, args)
+                self.options[name] = value
+        elif command == "set-hook":
+            self.hook = "-u" not in args
+        elif command == "send-keys":
+            self.keys.append(args[-1])
+            self.short = self.tall = IDLE
+        else:
+            pytest.fail(f"unexpected tmux command {args!r}")
+        return subprocess.CompletedProcess(args, 0, stdout=out)
+
+
+@pytest.mark.parametrize(("footer", "key"), [("", "Enter"), ("Enter to select\n", "1")])
+def test_read_keeps_the_whole_dialog_until_yes_is_answered(footer, key):
+    run = Window(PERMISSION_CUT + footer, PERMISSION_WHOLE + footer)
+    run.redraws = ["", run.short]
+    waits = []
+    dialog = dialogs.read(TARGET, run=run, sleep=waits.append)
+    assert waits == [0.25] * 3
+    assert not dialog["cut"] and dialog["options"][0]["ok"]
+    assert dialog["key"] == dialogs.parse(run.tall)["key"] != dialogs.parse(run.short)["key"]
+    assert run.options == {"@dialog-height": "18", "window-size": "manual"}
+    assert run.calls.count("display-message") == 1
+    assert dialogs.read(TARGET, run=run, sleep=waits.append) == dialog
+    assert run.sizes == [(96, 200)] and run.keys == []
+    assert dialogs.answer(TARGET, dialog["key"], 1, run=run, sleep=waits.append, in_front=front) == (True, "")
+    assert run.keys == [key] and run.sizes == [(96, 200), (96, 18)]
+    assert run.options == {}
+
+
+@pytest.mark.parametrize("settings", [{"attached": 1}, {"panes": 2}, {"alternate": 0},
+                                      {"height": 200}, {"height": 220}, {"height": "bad"}])
+def test_a_cut_dialog_stays_cut_when_the_window_cannot_grow(settings):
+    run = Window(tall=PERMISSION_CUT, **settings)
+    dialog = dialogs.read(TARGET, run=run)
+    assert dialog["cut"] and [o["ok"] for o in dialog["options"]] == [False, True]
+    assert not dialogs.answer(TARGET, dialog["key"], 1, run=run, in_front=front)[0]
+    assert not run.sizes and not run.options and not run.keys
+
+
+@pytest.mark.parametrize("screen", [IDLE, SWITCH], ids=["idle", "whole"])
+def test_an_ordinary_read_costs_at_most_one_extra_call(screen):
+    run = Window(short=screen)
+    assert bool(dialogs.read(TARGET, run=run)) == bool(dialogs.parse(screen))
+    assert len(run.calls) <= 2 and not run.sizes and not run.keys
+
+
+@pytest.mark.parametrize("tall", ["more text\n" + PERMISSION_CUT, IDLE], ids=["still-cut", "gone"])
+def test_an_unsuccessful_redraw_restores_and_remembers_only_the_original_cut_key(tall):
+    run = Window(tall=tall)
+    waits = []
+    dialog = dialogs.read(TARGET, run=run, sleep=waits.append)
+    assert waits == [0.25] * 8
+    assert dialog["key"] == dialogs.parse(PERMISSION_CUT)["key"] and not dialog["options"][0]["ok"]
+    assert run.options == {"@dialog-tried": dialog["key"]}
+    assert dialogs.read(TARGET, run=run, sleep=waits.append) == dialog
+    assert run.sizes == [(96, 200), (96, 18)] and not run.keys
+    run.short = "another command\n" + PERMISSION_CUT
+    run.tall = RULE + "\n" + run.short
+    assert not dialogs.read(TARGET, run=run, sleep=waits.append)["cut"]
+    assert run.height == 200
+
+
+@pytest.mark.parametrize("attached", [False, True])
+def test_read_restores_when_the_dialog_goes_or_a_client_attaches(attached):
+    run = Window()
+    assert not dialogs.read(TARGET, run=run, sleep=lambda s: None)["cut"]
+    if attached:
+        run.attached = 1
+    else:
+        run.tall = run.short = IDLE
+    dialog = dialogs.read(TARGET, run=run, sleep=lambda s: None)
+    if attached:
+        assert dialog["key"] == dialogs.parse(run.short)["key"] and not dialog["options"][0]["ok"]
+    else:
+        assert dialog is None
+    assert run.sizes == [(96, 200), (96, 18)] and not run.options and not run.keys
+
+
+def test_two_readers_never_restore_the_window_under_each_other():
+    run = Window()
+    run.redraws = ["", ""]                      # blank while the client redraws
+    entered, got = threading.Event(), []
+
+    def slow(seconds):
+        entered.set()
+        time.sleep(0.05)
+
+    first = threading.Thread(target=lambda: got.append(dialogs.read(TARGET, run=run, sleep=slow)))
+    first.start()
+    assert entered.wait(5)
+    got.append(dialogs.read(TARGET, run=run, sleep=slow))
+    first.join(5)
+    assert [d["cut"] for d in got] == [False, False]
+    assert run.sizes == [(96, 200)] and "@dialog-tried" not in run.options
+
+
+def test_the_attach_hook_is_set_only_while_the_window_is_tall():
+    run = Window()
+    dialogs.read(TARGET, run=run, sleep=lambda s: None)
+    assert run.hook
+    dialogs.settle(TARGET["pane"], run=run)
+    assert not run.hook
+
+
+def test_the_first_saved_height_wins_and_settling_twice_is_safe():
+    run = Window()
+    run.options["@dialog-height"] = "24"
+    assert not dialogs.read(TARGET, run=run, sleep=lambda s: None)["cut"]
+    dialogs.settle(TARGET["pane"], run=run)
+    dialogs.settle(TARGET["pane"], run=run)
+    assert run.sizes == [(96, 200), (96, 24)] and not run.options and not run.keys
+
+
+def test_a_stale_answer_leaves_the_new_dialog_tall():
+    run = Window()
+    dialog = dialogs.read(TARGET, run=run, sleep=lambda s: None)
+    run.tall = SWITCH
+    assert not dialogs.answer(TARGET, dialog["key"], 1, run=run, in_front=front)[0]
+    assert run.sizes == [(96, 200)] and not run.keys
+    assert run.options["@dialog-height"] == "18"
+
+
+def test_a_failed_cleanup_can_be_retried_after_an_answer():
+    window = Window()
+    dialog = dialogs.read(TARGET, run=window, sleep=lambda s: None)
+
+    def run(args, **kwargs):
+        if args[-1] == "window-size":
+            raise subprocess.TimeoutExpired("tmux", 5)
+        return window(args, **kwargs)
+
+    assert dialogs.answer(TARGET, dialog["key"], 1, run=run, sleep=lambda s: None, in_front=front)[0]
+    assert window.options["@dialog-height"] == "18"
+    assert dialogs.read(TARGET, run=window, sleep=lambda s: None) is None
+    assert window.height == 18 and not window.options and window.keys == ["Enter"]
+
+
+@pytest.mark.parametrize(("command", "error"), [
+    ("display-message", OSError()),
+    ("set-option", subprocess.CalledProcessError(1, "tmux")),
+    ("resize-window", subprocess.TimeoutExpired("tmux", 5)),
+])
+def test_tmux_failures_leave_the_original_cut_dialog_unanswerable(command, error):
+    window = Window()
+
+    def run(args, **kwargs):
+        if args[1] == command:
+            raise error
+        return window(args, **kwargs)
+
+    dialog = dialogs.read(TARGET, run=run, sleep=lambda s: None)
+    assert dialog["key"] == dialogs.parse(PERMISSION_CUT)["key"] and not dialog["options"][0]["ok"]
+    assert window.height == 18 and not window.keys
+    dialogs.settle(TARGET["pane"], run=run)
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="tmux unavailable")
+def test_a_private_tmux_client_redraws_the_alternate_screen_on_resize():
+    script = r"""
+import os, signal, sys
+lines = sys.argv[1].splitlines()
+def draw(*args):
+    visible = lines[-os.get_terminal_size().lines:]
+    os.write(1, ("\033[H\033[2J" + "\r\n".join(visible)).encode())
+signal.signal(signal.SIGWINCH, draw)
+os.write(1, b"\033[?1049h")
+draw()
+while True:
+    signal.pause()
+"""
+    server = ["tmux", "-L", "dialog-" + uuid.uuid4().hex, "-f", "/dev/null"]
+    with tempfile.TemporaryDirectory() as sockets:
+        env = dict(os.environ, TMUX_TMPDIR=sockets)
+
+        def run(args, **kwargs):
+            assert args[0] == "tmux" and kwargs["timeout"] > 0
+            return subprocess.run([*server, *args[1:]], env=env, **kwargs)
+
+        def tmux(*args):
+            return run(["tmux", *args], check=True, timeout=5, capture_output=True, text=True).stdout.strip()
+
+        try:
+            pane = tmux("new-session", "-d", "-x", "96", "-y", "11", "-P", "-F", "#{pane_id}",
+                        sys.executable, "-c", script, PERMISSION_WHOLE)
+            for _ in range(50):
+                short = dialogs.parse(tmux("capture-pane", "-p", "-t", pane))
+                if short:
+                    break
+                time.sleep(0.05)
+            assert short and short["cut"]
+            dialog = dialogs.read({"pane": pane}, run=run)
+            assert dialog["question"].startswith("Command") and dialog["options"][0]["ok"]
+            assert tmux("display-message", "-p", "-t", pane, "#{window_width} #{window_height}") == "96 200"
+            # Someone opens the session: no read needed, their terminal's size rules.
+            master, slave = pty.openpty()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            client = subprocess.Popen([*server, "attach", "-t", pane], env=dict(env, TERM="xterm"),
+                                      stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+            try:
+                for _ in range(100):
+                    size = tmux("display-message", "-p", "-t", pane, "#{window_width}x#{window_height}")
+                    if size.startswith("80x"):
+                        break
+                    time.sleep(0.05)
+                assert size in ("80x23", "80x24"), size
+            finally:
+                client.kill()
+                client.wait(5)
+                os.close(master)
+                os.close(slave)
+            dialogs.settle(pane, run=run)
+            assert "77" not in tmux("show-hooks", "-t", pane, "client-attached")
+            assert tmux("display-message", "-p", "-t", pane, "#{window_height}|#{@dialog-height}") == "11|"
+            assert tmux("show-options", "-wqv", "-t", pane, "window-size") == ""
+        finally:
+            run(["tmux", "kill-server"], timeout=5, capture_output=True)
 
 
 def test_a_choice_is_pressed_once_and_done_when_the_dialog_goes():
