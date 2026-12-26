@@ -27,6 +27,9 @@ _NO = re.compile(r"^No\b", re.I)
 # A dialog's own box is drawn from the pane's left edge; a side panel's bar
 # stands well to the right of it.
 _PANEL_MIN_COLUMN = 20
+_TALL_ROWS = 200
+_WINDOW_FORMAT = ("#{session_attached}|#{window_panes}|#{alternate_on}|#{window_width}|"
+                  "#{window_height}|#{@dialog-height}|#{@dialog-tried}")
 
 
 def _cells(line: str) -> dict[int, int]:
@@ -68,10 +71,10 @@ def _without_side_panel(screen: str) -> str:
     return screen or ""
 
 
-def parse(screen: str) -> dict | None:
+def parse(screen: str | None) -> dict | None:
     """Return a bottom-of-pane dialog, or ``None`` when one is not drawn."""
-    screen = _without_side_panel(screen)
-    lines = [ln.rstrip() for ln in (screen or "").splitlines() if ln.strip()]
+    screen = _without_side_panel(screen or "")
+    lines = [ln.rstrip() for ln in screen.splitlines() if ln.strip()]
     if not lines:
         return None
     if any(_EMPTY_BOX.match(x) for x in lines[-8:]):
@@ -129,12 +132,77 @@ def parse(screen: str) -> dict | None:
     return {"question": text, "options": options, "multi": multi, "cut": cut, "key": key, "confirm": confirm}
 
 
-def _capture(pane: str, run) -> str:
+def _tmux(run, *args: str) -> str | None:
+    """Return stdout, including empty output on success, or None on failure."""
     try:
-        return run(["tmux", "capture-pane", "-p", "-t", pane],
-                   capture_output=True, text=True, timeout=5).stdout or ""
-    except (OSError, subprocess.SubprocessError):
-        return ""
+        return run(["tmux", *args], check=True, capture_output=True, text=True, timeout=5).stdout or ""
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _capture(pane: str, run) -> str | None:
+    return _tmux(run, "capture-pane", "-p", "-t", pane)
+
+
+def settle(pane: str, run=subprocess.run) -> None:
+    """Restore a window enlarged for a dialog and hand sizing back to tmux."""
+    if not pane:
+        return
+    saved = (_tmux(run, "display-message", "-p", "-t", pane, "#{@dialog-height}") or "").strip()
+    if not re.fullmatch(r"[1-9][0-9]*", saved):
+        return
+    # Keep the original height for another attempt if restoration fails.
+    if _tmux(run, "resize-window", "-t", pane, "-y", saved) is None:
+        return
+    if _tmux(run, "set-option", "-wu", "-t", pane, "window-size") is not None:
+        _tmux(run, "set-option", "-wu", "-t", pane, "@dialog-height")
+
+
+def _read_dialog(pane: str, run, sleep) -> dict | None:
+    """Keep a whole dialog at the height where it was read until it goes away or a client attaches."""
+    screen = _capture(pane, run)
+    if screen is None:
+        return None
+    dialog = parse(screen)
+    window = _tmux(run, "display-message", "-p", "-t", pane, _WINDOW_FORMAT)
+    if not window:
+        return dialog
+    try:
+        fields = window.rstrip("\n").split("|")
+        attached, panes, alternate, width, height = map(int, fields[:5])
+        saved, tried = fields[5:]
+    except ValueError:
+        return dialog
+    if saved and (not dialog or attached > 0):
+        settle(pane, run)
+        sleep(0.25)
+        return parse(_capture(pane, run))
+    if not dialog or not dialog["cut"] or dialog["key"] == tried:
+        return dialog
+    if (attached, panes, alternate) != (0, 1, 1) or width <= 0 or not 0 < height < _TALL_ROWS:
+        return dialog
+
+    # The alternate screen has no scrollback. Save the first height even if
+    # two readers arrive together (-o refuses to overwrite an existing value).
+    if not saved:
+        if _tmux(run, "set-option", "-wo", "-t", pane, "@dialog-height", str(height)) is None:
+            return dialog
+    elif not re.fullmatch(r"[1-9][0-9]*", saved):
+        return dialog
+    if _tmux(run, "resize-window", "-t", pane, "-x", str(width), "-y", str(_TALL_ROWS)) is None:
+        settle(pane, run)
+        return dialog
+    for _ in range(8):
+        sleep(0.25)
+        screen = _capture(pane, run)
+        if screen is None:
+            break
+        whole = parse(screen)
+        if whole and not whole["cut"]:
+            return whole  # Keep this drawing and its key for answer().
+    settle(pane, run)
+    _tmux(run, "set-option", "-w", "-t", pane, "@dialog-tried", dialog["key"])
+    return dialog
 
 
 def answerable(dialog: dict, n: int) -> bool:
@@ -144,11 +212,11 @@ def answerable(dialog: dict, n: int) -> bool:
     return not dialog["cut"] or bool(_NO.match(option["label"]))  # cut: never answer Yes blind
 
 
-def read(target: dict, run=subprocess.run) -> dict | None:
+def read(target: dict, run=subprocess.run, sleep=time.sleep) -> dict | None:
     """The dialog now drawn in a target pane, with answerable choices marked."""
     if not target.get("pane"):
         return None
-    dialog = parse(_capture(target["pane"], run))
+    dialog = _read_dialog(target["pane"], run, sleep)
     if dialog:
         for option in dialog["options"]:
             option["ok"] = answerable(dialog, option["n"])
@@ -187,7 +255,10 @@ def answer(target: dict, key: str, n: int, run=subprocess.run, sleep=time.sleep,
             run(["tmux", "send-keys", "-t", pane, str(n)], check=True, timeout=5)
         except (OSError, subprocess.SubprocessError):
             return False, "the key did not go"
-        return (True, "") if _gone(pane, key, run, sleep) else (False, "pressed, but its screen did not change")
+        if not _gone(pane, key, run, sleep):
+            return False, "pressed, but its screen did not change"
+        settle(pane, run)
+        return True, ""
     # A confirm dialog: move with the arrows (they never submit), check it is
     # still this dialog with that choice selected, then Enter.  The dialog that
     # gets Enter is the one just checked.
@@ -212,4 +283,7 @@ def answer(target: dict, key: str, n: int, run=subprocess.run, sleep=time.sleep,
         run(["tmux", "send-keys", "-t", pane, "Enter"], check=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return False, "Enter did not go"
-    return (True, "") if _gone(pane, key, run, sleep) else (False, "confirmed, but the dialog is still up")
+    if not _gone(pane, key, run, sleep):
+        return False, "confirmed, but the dialog is still up"
+    settle(pane, run)
+    return True, ""
