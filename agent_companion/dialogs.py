@@ -24,8 +24,13 @@ _FOOTER = re.compile(r"Esc to cancel|Enter to (?:select|confirm)", re.I)
 # An MCP server's confirmation draws its two answers as buttons on one line,
 # unnumbered, under its message. A form has its fields between the two.
 _BUTTONS = re.compile(r"^\s*(❯\s*)?(Accept)\s+(❯\s*)?(Decline)\s*$")
+_MCP_HEAD = re.compile(r"^ {2}MCP server “.+” requests your input\s*$")
+# The client indents every line of the server's message, so only its own
+# border starts at the pane's edge. A rule inside the message is message.
+_BORDER = re.compile(r"^[─━▔═]{40,}\s*$")
 _FIELD = re.compile(r"^(?: {4}| {2}❯ )\S.*:\s")
-_FOLDED = re.compile(r"^\s*… \(\+\d+ more lines?\)\s*$")
+# "… (+69 more lines)", or a word wider than the pane clipped with "…".
+_FOLDED = re.compile(r"^\s*… \(\+\d+ more lines?\)\s*$|…\s*$")
 _BOX = re.compile(r"^\s*│\s?")
 _CHECK = re.compile(r"^\[[ ✔✓x]\]\s*")
 _TERMINAL_ONLY = re.compile(r"^(?:Type something|Chat about this)\b", re.I)
@@ -102,17 +107,18 @@ def _parse_buttons(lines: list[str], tail: int) -> dict | None:
         return None
     question: list[str] = []
     top = tail - 2
-    while top >= 0 and not _RULE.match(lines[top]) and len(question) < 30:
+    while top >= 0 and not _BORDER.match(lines[top]) and len(question) < 30:
         question.append(lines[top])
         top -= 1
     question.reverse()
-    folded = any(_FOLDED.match(line) for line in question)
+    folded = any(_FOLDED.search(line) for line in question)
+    headed = bool(question) and bool(_MCP_HEAD.match(question[0]))
     form = any(_FIELD.match(line) for line in question)
     whole = "\n".join(line.replace("❯", " ") for line in lines[top + 1:tail])
     return {"question": "\n".join(line.replace("❯", " ").strip() for line in question),
             "options": [{"n": n, "label": match.group(2 * n), "selected": bool(match.group(2 * n - 1)),
                          "terminal_only": form} for n in (1, 2)],
-            "multi": False, "cut": folded or top < 0 or len(question) >= 30, "folded": folded,
+            "multi": False, "cut": folded or not headed or top < 0 or len(question) >= 30, "folded": folded,
             "key": hashlib.sha1(whole.encode()).hexdigest()[:16], "confirm": True}
 
 
