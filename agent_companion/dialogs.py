@@ -20,11 +20,16 @@ _OPTION = re.compile(r"^\s*(?:│\s*)?(❯\s*)?(\d{1,2})\.\s+(.*\S)\s*$")
 # prompt's command from its reason, and both remain part of the question.
 _RULE = re.compile(r"^\s*[─━▔═]{40,}\s*$")
 _EMPTY_BOX = re.compile(r"^\s*❯\s*$")
-_FOOTER = re.compile(r"Esc to cancel|Enter to (?:select|confirm)")
+_FOOTER = re.compile(r"Esc to cancel|Enter to (?:select|confirm)", re.I)
+# An MCP server's confirmation draws its two answers as buttons on one line,
+# unnumbered, under its message. A form has its fields between the two.
+_BUTTONS = re.compile(r"^\s*(❯\s*)?(Accept)\s+(❯\s*)?(Decline)\s*$")
+_FIELD = re.compile(r"^(?: {4}| {2}❯ )\S.*:\s")
+_FOLDED = re.compile(r"^\s*… \(\+\d+ more lines?\)\s*$")
 _BOX = re.compile(r"^\s*│\s?")
 _CHECK = re.compile(r"^\[[ ✔✓x]\]\s*")
 _TERMINAL_ONLY = re.compile(r"^(?:Type something|Chat about this)\b", re.I)
-_NO = re.compile(r"^No\b", re.I)
+_NO = re.compile(r"^(?:No|Decline)\b", re.I)
 # A dialog's own box is drawn from the pane's left edge; a side panel's bar
 # stands well to the right of it.
 _PANEL_MIN_COLUMN = 20
@@ -84,6 +89,33 @@ def _without_side_panel(screen: str) -> str:
     return screen or ""
 
 
+def _parse_buttons(lines: list[str], tail: int) -> dict | None:
+    """An MCP server's Accept and Decline, or ``None``.
+
+    Any arrow moves between the two buttons, so they answer as a two-line
+    list does. A form needs its fields filled in first: it is shown, and
+    answered in its terminal. A message the client folded ("… (+69 more
+    lines)") is cut at any height, so Accept is never pressed for it.
+    """
+    match = _BUTTONS.match(lines[tail - 1]) if 0 < tail < len(lines) else None
+    if not match or "to navigate" not in lines[tail]:
+        return None
+    question: list[str] = []
+    top = tail - 2
+    while top >= 0 and not _RULE.match(lines[top]) and len(question) < 30:
+        question.append(lines[top])
+        top -= 1
+    question.reverse()
+    folded = any(_FOLDED.match(line) for line in question)
+    form = any(_FIELD.match(line) for line in question)
+    whole = "\n".join(line.replace("❯", " ") for line in lines[top + 1:tail])
+    return {"question": "\n".join(line.replace("❯", " ").strip() for line in question),
+            "options": [{"n": n, "label": match.group(2 * n), "selected": bool(match.group(2 * n - 1)),
+                         "terminal_only": form} for n in (1, 2)],
+            "multi": False, "cut": folded or top < 0 or len(question) >= 30, "folded": folded,
+            "key": hashlib.sha1(whole.encode()).hexdigest()[:16], "confirm": True}
+
+
 def parse(screen: str | None) -> dict | None:
     """Return a bottom-of-pane dialog, or ``None`` when one is not drawn."""
     screen = _without_side_panel(screen or "")
@@ -96,6 +128,9 @@ def parse(screen: str | None) -> dict | None:
     while tail and _FOOTER.search(lines[tail - 1]) and not _OPTION.match(lines[tail - 1]):
         tail -= 1
     footer = " ".join(lines[tail:])
+    buttons = _parse_buttons(lines, tail)
+    if buttons:
+        return buttons
     last = next((i for i in range(tail - 1, max(-1, tail - 7), -1) if _OPTION.match(lines[i])), None)
     if last is None:
         return None
@@ -141,7 +176,7 @@ def parse(screen: str | None) -> dict | None:
     key = hashlib.sha1(whole.encode()).hexdigest()[:16]
     # "Enter to select" lists take the digit as the answer; any other list
     # is moved to and confirmed.
-    confirm = "Enter to select" not in footer
+    confirm = "enter to select" not in footer.lower()
     return {"question": text, "options": options, "multi": multi, "cut": cut, "key": key, "confirm": confirm}
 
 
@@ -191,7 +226,7 @@ def _read_dialog(pane: str, run, sleep) -> dict | None:
         settle(pane, run)
         sleep(0.25)
         return parse(_capture(pane, run))
-    if not dialog or not dialog["cut"] or dialog["key"] == tried:
+    if not dialog or not dialog["cut"] or dialog.get("folded") or dialog["key"] == tried:
         return dialog
     if (attached, panes, alternate) != (0, 1, 1) or width <= 0 or not 0 < height < _TALL_ROWS:
         return dialog
