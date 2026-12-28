@@ -23,6 +23,10 @@ _EMPTY_BOX = re.compile(r"^\s*❯\s*$")
 _FOOTER = re.compile(r"Esc to cancel|Enter to (?:select|confirm)", re.I)
 # An MCP server's confirmation draws its two answers as buttons on one line,
 # unnumbered, under its message. A form has its fields between the two.
+# tmux ends a row with a newline and nothing else. splitlines() would also
+# break at characters a message may hold (U+0085, U+2028, a form feed), and
+# so let a message draw what reads as a new row at the pane's edge.
+_ODD = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
 _BUTTONS = re.compile(r"^\s*(❯\s*)?(Accept)\s+(❯\s*)?(Decline)\s*$")
 _MCP_HEAD = re.compile(r"^ {2}MCP server “.+” requests your input\s*$")
 # The client indents every line of the server's message, so only its own
@@ -80,7 +84,7 @@ def _without_side_panel(screen: str) -> str:
     the panel's words: its rule is no longer a rule, its question runs up
     into the conversation and its choices are named with the panel's text.
     """
-    rows = (screen or "").splitlines()
+    rows = (screen or "").split("\n")
     while rows and not rows[-1].strip():
         rows.pop()
     if len(rows) < 6:
@@ -111,7 +115,7 @@ def _parse_buttons(lines: list[str], tail: int) -> dict | None:
         question.append(lines[top])
         top -= 1
     question.reverse()
-    folded = any(_FOLDED.search(line) for line in question)
+    folded = any(_FOLDED.search(line) or _ODD.search(line) for line in question)
     headed = bool(question) and bool(_MCP_HEAD.match(question[0]))
     form = any(_FIELD.match(line) for line in question)
     whole = "\n".join(line.replace("❯", " ") for line in lines[top + 1:tail])
@@ -125,7 +129,7 @@ def _parse_buttons(lines: list[str], tail: int) -> dict | None:
 def parse(screen: str | None) -> dict | None:
     """Return a bottom-of-pane dialog, or ``None`` when one is not drawn."""
     screen = _without_side_panel(screen or "")
-    lines = [ln.rstrip() for ln in screen.splitlines() if ln.strip()]
+    lines = [ln.rstrip() for ln in screen.split("\n") if ln.strip()]
     if not lines:
         return None
     if any(_EMPTY_BOX.match(x) for x in lines[-8:]):
